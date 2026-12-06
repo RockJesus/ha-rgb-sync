@@ -73,7 +73,15 @@ from .const import (
     PROTOCOL_NETWORK,
     PROTOCOL_WLED,
 )
-from .discovery import async_add_to_entry, async_scan_devices, build_device
+from .discovery import (
+    async_add_to_entry,
+    async_scan_devices,
+    build_device,
+    candidate_from_ble_info,
+    candidate_from_zeroconf_info,
+    configured_identities,
+    device_identity,
+)
 from .transports import async_validate_device
 
 _LOGGER = logging.getLogger(__name__)
@@ -289,34 +297,41 @@ class RgbSyncConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         return await self._async_device_step(PROTOCOL_MQTT, user_input, _mqtt_schema())
 
     # -- discovery (bluetooth / mDNS) ----------------------------------
+    def _hub_devices(self) -> list[dict[str, Any]]:
+        """Devices that are already part of the (single) hub entry."""
+        entries = self.hass.config_entries.async_entries(DOMAIN)
+        if not entries:
+            return []
+        entry = entries[0]
+        source = dict(entry.options or entry.data or {})
+        return [dict(device) for device in source.get(CONF_DEVICES, [])]
+
+    def _async_queue_discovered(self, candidate: dict[str, Any] | None) -> config_entries.ConfigFlowResult | None:
+        """Reject unusable or already configured discoveries."""
+        if not candidate:
+            return self.async_abort(reason="invalid_discovery_info")
+        if device_identity(candidate) in configured_identities(self._hub_devices()):
+            return self.async_abort(reason="device_already_configured")
+        self._discovered = candidate
+        self.context["title_placeholders"] = {"name": str(candidate.get(CONF_NAME, ""))}
+        return None
+
     async def async_step_bluetooth(
         self, discovery_info: Any | None = None
     ) -> config_entries.ConfigFlowResult:
-        address = str(getattr(discovery_info, "address", "") or "").strip().upper()
-        if not address:
-            return self.async_abort(reason="invalid_discovery_info")
-        name = str(getattr(discovery_info, "name", "") or "").strip() or f"蓝牙灯带 {address[-5:]}"
-        self._discovered = {
-            CONF_PROTOCOL: PROTOCOL_BLE,
-            CONF_NAME: name,
-            CONF_ADDRESS: address,
-        }
+        """Handle a BLE advertisement forwarded by the bluetooth integration."""
+        abort = self._async_queue_discovered(candidate_from_ble_info(discovery_info))
+        if abort is not None:
+            return abort
         return await self._async_discovered_step()
 
     async def async_step_zeroconf(
         self, discovery_info: Any | None = None
     ) -> config_entries.ConfigFlowResult:
-        host = str(getattr(discovery_info, "host", "") or "").strip()
-        if not host:
-            return self.async_abort(reason="invalid_discovery_info")
-        service_name = str(getattr(discovery_info, "name", "") or "").strip()
-        label = service_name.split(".")[0] or host
-        self._discovered = {
-            CONF_PROTOCOL: PROTOCOL_WLED,
-            CONF_NAME: label,
-            CONF_HOST: host,
-            CONF_PORT: int(getattr(discovery_info, "port", 80) or 80),
-        }
+        """Handle an mDNS result for ``_wled._tcp.local.`` forwarded by zeroconf."""
+        abort = self._async_queue_discovered(candidate_from_zeroconf_info(discovery_info))
+        if abort is not None:
+            return abort
         return await self._async_discovered_step()
 
     async def async_step_discovered(

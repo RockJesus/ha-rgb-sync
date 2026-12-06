@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from ipaddress import IPv4Address
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -26,13 +28,13 @@ SCAN = "custom_components.rgb_sync.config_flow.async_scan_devices"
 VALIDATE = "custom_components.rgb_sync.config_flow.async_validate_device"
 
 
-def _hub_entry(**options) -> MockConfigEntry:
+def _hub_entry(devices: list[dict[str, object]] | None = None, **options) -> MockConfigEntry:
     return MockConfigEntry(
         domain=DOMAIN,
         title="全屋 RGB",
         unique_id=DOMAIN,
         data={CONF_DEVICES: []},
-        options={CONF_DEVICES: [], CONF_AUTO_ADD: True, **options},
+        options={CONF_DEVICES: list(devices or []), CONF_AUTO_ADD: True, **options},
     )
 
 
@@ -280,3 +282,122 @@ async def test_build_device_normalises(protocol):
     assert device[CONF_PROTOCOL] == protocol
     assert device["name"] == "Dev"
     assert len(device["id"]) == 10
+
+
+def test_clean_service_label_unescapes():
+    assert discovery.clean_service_label(r"WLED\032Living\032Room._wled._tcp.local.") == "WLED Living Room"
+    assert discovery.clean_service_label("wled-abc._wled._tcp.local.") == "wled-abc"
+    assert discovery.clean_service_label("") == ""
+
+
+@dataclass(slots=True)
+class _FakeZeroconfInfo:
+    """Mirror of ``homeassistant.helpers.service_info.zeroconf.ZeroconfServiceInfo``."""
+
+    ip_address: object
+    ip_addresses: list[object]
+    port: int | None
+    hostname: str
+    type: str
+    name: str
+    properties: dict[str, object]
+
+    @property
+    def host(self) -> str:
+        return str(self.ip_address)
+
+
+def test_candidate_from_zeroconf_info_dataclass():
+    info = _FakeZeroconfInfo(
+        ip_address=IPv4Address("10.0.0.42"),
+        ip_addresses=[IPv4Address("10.0.0.42")],
+        port=80,
+        hostname="wled-abc.local.",
+        type="_wled._tcp.local.",
+        name=r"Stairs\032Strip._wled._tcp.local.",
+        properties={"mac": "aabbcc"},
+    )
+    candidate = discovery.candidate_from_zeroconf_info(info)
+    assert candidate is not None
+    assert candidate[CONF_PROTOCOL] == PROTOCOL_WLED
+    assert candidate["host"] == "10.0.0.42"
+    assert candidate["port"] == 80
+    assert candidate["name"] == "Stairs Strip"
+
+
+def test_candidate_from_zeroconf_info_hostname_only():
+    info = _FakeZeroconfInfo(
+        ip_address=None,
+        ip_addresses=[],
+        port=None,
+        hostname="wled-xyz.local.",
+        type="_wled._tcp.local.",
+        name="wled-xyz._wled._tcp.local.",
+        properties={},
+    )
+    candidate = discovery.candidate_from_zeroconf_info(info)
+    assert candidate is not None
+    assert candidate["host"] == "wled-xyz.local"
+    assert candidate["port"] == 80
+
+
+def test_candidate_from_zeroconf_info_dict_and_invalid():
+    candidate = discovery.candidate_from_zeroconf_info(
+        {"host": "10.0.0.7", "port": 81, "name": "wled-7._wled._tcp.local."}
+    )
+    assert candidate is not None
+    assert candidate["host"] == "10.0.0.7"
+    assert candidate["port"] == 81
+    assert candidate["name"] == "wled-7"
+
+    assert discovery.candidate_from_zeroconf_info(None) is None
+    assert discovery.candidate_from_zeroconf_info({"port": 80}) is None
+    assert discovery.candidate_from_zeroconf_info({"type": "_http._tcp.local.", "host": "1.2.3.4"}) is None
+
+
+async def test_config_flow_zeroconf_accepts_dict_payload(hass):
+    entry = _hub_entry()
+    entry.add_to_hass(hass)
+
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN,
+        context={"source": "zeroconf"},
+        data={"host": "10.0.0.21", "port": 80, "name": "wled-dict._wled._tcp.local."},
+    )
+    assert result["step_id"] == "discovered"
+    assert result["description_placeholders"]["name"] == "wled-dict"
+    assert result["description_placeholders"]["protocol"] == PROTOCOL_WLED
+
+
+async def test_config_flow_zeroconf_skips_configured_device(hass):
+    entry = _hub_entry(
+        devices=[{CONF_PROTOCOL: PROTOCOL_WLED, "host": "10.0.0.12", "port": 80, "name": "old"}]
+    )
+    entry.add_to_hass(hass)
+
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN,
+        context={"source": "zeroconf"},
+        data={"host": "10.0.0.12", "port": 80, "name": "wled-old._wled._tcp.local."},
+    )
+    assert result["type"] == "abort"
+    assert result["reason"] == "device_already_configured"
+
+
+async def test_config_flow_bluetooth_skips_configured_device(hass):
+    entry = _hub_entry(
+        devices=[{CONF_PROTOCOL: PROTOCOL_BLE, "address": "AA:BB:CC:DD:EE:FF", "name": "old"}]
+    )
+    entry.add_to_hass(hass)
+
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN,
+        context={"source": "bluetooth"},
+        data=SimpleNamespace(
+            address="aa:bb:cc:dd:ee:ff",
+            name="Triones-ABCDEF",
+            service_uuids=[DEFAULT_BLE_SERVICE_UUID],
+        ),
+    )
+    assert result["type"] == "abort"
+    assert result["reason"] == "device_already_configured"

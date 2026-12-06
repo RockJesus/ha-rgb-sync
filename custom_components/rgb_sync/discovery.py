@@ -94,24 +94,40 @@ def filter_new_candidates(
     return result
 
 
+def field(source: Any, key: str, default: Any = None) -> Any:
+    """Read ``key`` from either a mapping or an object.
+
+    Home Assistant passes discovery payloads as dataclasses
+    (``ZeroconfServiceInfo``, ``BluetoothServiceInfo``) today, but plain dicts
+    are also common in tests and in older releases, so both shapes are read.
+    """
+    if source is None:
+        return default
+    if isinstance(source, dict):
+        value = source.get(key, default)
+    else:
+        value = getattr(source, key, default)
+    return default if value is None else value
+
+
 # ---------------------------------------------------------------------------
 # Bluetooth LE
 # ---------------------------------------------------------------------------
 def _is_ble_light(info: Any) -> bool:
     """True when a BLE advertisement looks like an RGB controller."""
-    service_uuids = [str(uuid).lower() for uuid in (getattr(info, "service_uuids", None) or [])]
+    service_uuids = [str(uuid).lower() for uuid in (field(info, "service_uuids", []) or [])]
     if DEFAULT_BLE_SERVICE_UUID in service_uuids:
         return True
-    name = str(getattr(info, "name", None) or "").lower()
+    name = str(field(info, "name", "") or "").lower()
     return any(hint in name for hint in BLE_NAME_HINTS)
 
 
 def candidate_from_ble_info(info: Any) -> dict[str, Any] | None:
     """Turn a BLE advertisement into a device definition."""
-    address = str(getattr(info, "address", "") or "").strip().upper()
+    address = str(field(info, "address", "") or "").strip().upper()
     if not address or not _is_ble_light(info):
         return None
-    name = str(getattr(info, "name", None) or "").strip()
+    name = str(field(info, "name", "") or "").strip()
     return {
         CONF_PROTOCOL: PROTOCOL_BLE,
         CONF_NAME: name or f"蓝牙灯带 {address[-5:]}",
@@ -165,19 +181,80 @@ def async_matter_candidates(hass: HomeAssistant) -> list[dict[str, Any]]:
 # ---------------------------------------------------------------------------
 # mDNS / WLED
 # ---------------------------------------------------------------------------
+def clean_service_label(service_name: str) -> str:
+    """Return a readable label from an mDNS instance name.
+
+    Instance names look like ``WLED-Living Room._wled._tcp.local.`` and encode
+    spaces as ``\\032`` per RFC 6763.
+    """
+    label = str(service_name or "").split(".")[0]
+    label = label.replace("\\032", " ").replace("\\", "")
+    return label.strip()
+
+
 def wled_candidate(service_name: str, addresses: list[str], port: int) -> dict[str, Any] | None:
-    """Build a WLED device definition from mDNS data."""
+    """Build a WLED device definition from raw mDNS data."""
     host = next((address for address in addresses if address), "")
     if not host:
         return None
-    label = service_name.split(".")[0].strip() or host
     return {
         CONF_PROTOCOL: PROTOCOL_WLED,
-        CONF_NAME: label,
+        CONF_NAME: clean_service_label(service_name) or host,
         CONF_HOST: host,
         CONF_PORT: int(port or 80),
         CONF_ENABLED: True,
     }
+
+
+def candidate_from_zeroconf_info(info: Any) -> dict[str, Any] | None:
+    """Build a WLED device from a ``ZeroconfServiceInfo`` or a plain dict.
+
+    ``ZeroconfServiceInfo`` exposes ``ip_address`` (the most recent usable
+    address), ``ip_addresses``, ``hostname`` and the service ``name``; a dict
+    payload may carry the same keys or only ``host``/``port``.
+    """
+    if info is None:
+        return None
+    if not str(field(info, "type", WLED_ZEROCONF_TYPE) or WLED_ZEROCONF_TYPE).lower().startswith(
+        WLED_ZEROCONF_TYPE.split(".")[0]
+    ):
+        return None
+
+    addresses: list[str] = []
+    primary = field(info, "ip_address", None)
+    if primary:
+        addresses.append(str(primary))
+    for address in field(info, "ip_addresses", []) or []:
+        text = str(address)
+        if text and text not in addresses:
+            addresses.append(text)
+    hostname = str(field(info, "hostname", "") or "").strip().rstrip(".")
+    if not addresses:
+        # Plain dict payloads (tests, manual calls) may only carry the address.
+        for key in ("host", "address"):
+            text = str(field(info, key, "") or "").strip()
+            if text and text.lower() != "none":
+                addresses.append(text)
+                break
+    if not addresses and hostname:
+        addresses.append(hostname)
+    if not addresses:
+        return None
+
+    name = str(field(info, "name", "") or "").strip() or hostname
+    return wled_candidate(name, addresses, int(field(info, "port", 80) or 80))
+
+
+def _shared_zeroconf(hass: HomeAssistant) -> Any:
+    """Return the Home Assistant zeroconf instance when it is available."""
+    try:
+        from homeassistant.components.zeroconf import async_get_async_zeroconf
+    except ImportError:  # pragma: no cover - zeroconf ships with Home Assistant
+        return None
+    try:
+        return async_get_async_zeroconf(hass)
+    except (AttributeError, KeyError, RuntimeError):  # pragma: no cover - not set up
+        return None
 
 
 async def async_zeroconf_candidates(
@@ -185,8 +262,10 @@ async def async_zeroconf_candidates(
 ) -> list[dict[str, Any]]:
     """Browse ``_wled._tcp.local.`` for WLED controllers.
 
-    A short-lived standalone zeroconf instance is used so discovery works even
-    when the Home Assistant ``zeroconf`` integration is not loaded.
+    The Home Assistant zeroconf instance is reused when it is set up (no extra
+    multicast socket, no duplicate browsing); otherwise a short-lived private
+    instance is used so the scan still works on installations where the
+    ``zeroconf`` integration was never loaded.
     """
     try:
         from zeroconf import ServiceStateChange
@@ -194,10 +273,13 @@ async def async_zeroconf_candidates(
     except ImportError:  # pragma: no cover - shipped with Home Assistant
         return []
 
-    try:
-        aiozc = AsyncZeroconf()
-    except (AttributeError, RuntimeError, OSError):  # pragma: no cover - no network
-        return []
+    aiozc = _shared_zeroconf(hass)
+    owns_instance = aiozc is None
+    if aiozc is None:
+        try:
+            aiozc = AsyncZeroconf()
+        except (AttributeError, RuntimeError, OSError):  # pragma: no cover - no network
+            return []
 
     found: dict[str, None] = {}
 
@@ -217,10 +299,11 @@ async def async_zeroconf_candidates(
                 await browser.async_cancel()
             except (RuntimeError, TypeError):  # pragma: no cover
                 pass
-        try:
-            await aiozc.async_close()
-        except (RuntimeError, TypeError):  # pragma: no cover
-            pass
+        if owns_instance:
+            try:
+                await aiozc.async_close()
+            except (RuntimeError, TypeError):  # pragma: no cover
+                pass
 
     candidates: list[dict[str, Any]] = []
     for name in found:

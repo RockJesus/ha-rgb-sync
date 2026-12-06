@@ -96,6 +96,7 @@
     "abort": {
       "already_configured": "The RGB Sync hub is already configured.",
       "device_added": "The discovered device was added to the hub.",
+      "device_already_configured": "This device is already part of the hub.",
       "invalid_discovery_info": "The discovery result was incomplete."
     }
   },

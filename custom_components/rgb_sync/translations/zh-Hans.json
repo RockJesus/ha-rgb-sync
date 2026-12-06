@@ -96,6 +96,7 @@
     "abort": {
       "already_configured": "全屋 RGB 中枢已经配置过了。",
       "device_added": "已把发现的设备加入全屋中枢。",
+      "device_already_configured": "这台设备已经在全屋 RGB 中枢里了。",
       "invalid_discovery_info": "发现结果不完整，已忽略。"
     }
   },
