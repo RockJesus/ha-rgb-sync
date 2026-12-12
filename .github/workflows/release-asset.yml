@@ -15,7 +15,9 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Build release asset
-        run: zip -r -q rgb_sync.zip hacs.json README.md custom_components/rgb_sync
+        run: |
+          cd custom_components/rgb_sync
+          zip -r -q "$GITHUB_WORKSPACE/rgb_sync.zip" . -x "*/__pycache__/*"
 
       - name: Attach asset to release
         uses: softprops/action-gh-release@v2
