@@ -13,7 +13,7 @@
     }
   ],
   "categories": [
-    "lighting"
+    "lighting.led_strips_controllers"
   ],
   "codeowners": [
     "@RockJesus"
@@ -27,7 +27,7 @@
   "integration_type": "hub",
   "iot_class": "local_push",
   "issue_tracker": "https://github.com/RockJesus/ha-rgb-sync/issues",
-  "version": "1.0.7",
+  "version": "1.0.8",
   "zeroconf": [
     "_wled._tcp.local."
   ]
